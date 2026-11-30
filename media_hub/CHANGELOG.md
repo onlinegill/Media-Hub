@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Added **24Six** (`https://24six.app`) integration in the Media Library (`🎧 24Six` tab).
+- Added **24Six Login** (email & password) saved persistently in Media Hub settings and tested on save.
+- Browse 24Six playlists, new releases, trending, and albums, search tracks, and play songs directly on any Home Assistant / Sonos speaker.
+
 ## 1.2.5
 
 ### Fixed

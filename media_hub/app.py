@@ -20,8 +20,9 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import ClientSession, ClientTimeout, web
 from playlists import PlaylistMixin
+from twentyfoursix import TwentyFourSixClient, TwentyFourSixError
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.3.0"
 UI_PORT = 8099
 PUBLIC_PORT = 8100
 MEDIA_ROOT = Path("/media")
@@ -164,6 +165,8 @@ class Store:
             "media_token": secrets.token_urlsafe(28),
             "default_output": "",
             "host_override": "",
+            "twentyfoursix_email": "",
+            "twentyfoursix_password": "",
             "radios": [],
             "schedules": [],
             "playlists": [],
@@ -208,6 +211,10 @@ class Store:
         return {
             "default_output": self.data.get("default_output", ""),
             "host_override": self.data.get("host_override", ""),
+            "twentyfoursix_email": self.data.get("twentyfoursix_email", ""),
+            "twentyfoursix_configured": bool(
+                self.data.get("twentyfoursix_email") and self.data.get("twentyfoursix_password")
+            ),
             "radios": [
                 {
                     "id": item.get("id", ""),
@@ -277,6 +284,7 @@ class MediaHub(PlaylistMixin):
         self.session = ClientSession(timeout=timeout)
         self.store = Store()
         self.ha = HAClient(self.session)
+        self.tfs = TwentyFourSixClient()
         self.detected_host = ""
         self.time_zone = "UTC"
         self.scheduler_task: asyncio.Task | None = None
@@ -353,6 +361,7 @@ class MediaHub(PlaylistMixin):
                 await self.playlist_task
             except asyncio.CancelledError:
                 pass
+        await self.tfs.close()
         await self.session.close()
 
     async def refresh_host(self) -> str:
@@ -952,6 +961,60 @@ class MediaHub(PlaylistMixin):
             raise last_exc
         return media_url
 
+    async def play_24six(
+        self,
+        entity_id: str,
+        content_id: str | int,
+        title: str = "24Six Track",
+        audio_format: str = "m4a",
+        announce: bool = False,
+    ) -> str:
+        email = str(self.store.data.get("twentyfoursix_email") or "").strip()
+        password = str(self.store.data.get("twentyfoursix_password") or "")
+        media_url = await self.tfs.resolve_stream_url(content_id, email, password, audio_format)
+        effective_entity_id = await self.resolve_play_target(entity_id)
+
+        data: dict[str, Any] = {
+            "entity_id": effective_entity_id,
+            "media_content_id": media_url,
+            "media_content_type": "music",
+        }
+        if announce:
+            data["announce"] = True
+
+        session_info = {
+            "title": title or "24Six Track",
+            "source": "24six",
+            "path": str(content_id),
+            "effective_entity_id": effective_entity_id,
+        }
+        self.active_media_sessions[entity_id] = session_info
+        if effective_entity_id != entity_id:
+            self.active_media_sessions[effective_entity_id] = session_info
+        self.active_radio_sessions.pop(entity_id, None)
+        self.active_radio_sessions.pop(effective_entity_id, None)
+
+        last_exc: BaseException | None = None
+        for attempt in (1, 2):
+            try:
+                await self.ha.call_service("play_media", data, timeout=30.0)
+                last_exc = None
+                break
+            except (asyncio.TimeoutError, HubError) as exc:
+                if isinstance(exc, HubError) and "join the group" not in str(exc).lower():
+                    raise
+                last_exc = exc
+                if attempt == 1:
+                    fallback = await self._resolve_sonos_fallback(str(data["entity_id"]), str(exc))
+                    if fallback != data["entity_id"]:
+                        data["entity_id"] = fallback
+                        session_info["effective_entity_id"] = fallback
+                        self.active_media_sessions[fallback] = session_info
+                await asyncio.sleep(2)
+        if last_exc is not None:
+            raise last_exc
+        return media_url
+
     async def _play_radio(
         self,
         station_id: str,
@@ -1297,7 +1360,7 @@ def friendly_size(size: int) -> str:
 async def api_error_middleware(request: web.Request, handler):
     try:
         return await handler(request)
-    except HubError as exc:
+    except (HubError, TwentyFourSixError) as exc:
         return json_response({"ok": False, "error": safe_error(exc)}, status=400)
     except web.HTTPException:
         raise
@@ -1359,6 +1422,8 @@ async def api_bootstrap(request: web.Request) -> web.Response:
                 "public_port": PUBLIC_PORT,
                 "time_zone": hub.time_zone,
                 "time_zone_override": hub.store.data.get("time_zone", ""),
+                "twentyfoursix_email": snapshot["twentyfoursix_email"],
+                "twentyfoursix_configured": snapshot["twentyfoursix_configured"],
             },
             "radios": snapshot["radios"],
             "schedules": snapshot["schedules"],
@@ -1618,6 +1683,83 @@ async def api_play_local(request: web.Request) -> web.Response:
         raise HubError("Unknown media source.")
     hub.active_radio_sessions.pop(entity_id, None)
     await hub.play_local(entity_id, source, relative_path, browser_host, announce)
+    return json_response({"ok": True})
+
+
+def _tfs_credentials(hub: MediaHub) -> tuple[str, str]:
+    email = str(hub.store.data.get("twentyfoursix_email") or "").strip()
+    password = str(hub.store.data.get("twentyfoursix_password") or "")
+    if not email or not password:
+        raise TwentyFourSixError("Save your 24Six email and password first.")
+    return email, password
+
+
+async def api_24six_login(request: web.Request) -> web.Response:
+    hub = require_hub()
+    payload = await request.json()
+    email = str(payload.get("email") or "").strip()
+    password = str(payload.get("password") or "")
+    if not password and email and email == hub.store.data.get("twentyfoursix_email"):
+        password = str(hub.store.data.get("twentyfoursix_password") or "")
+    await hub.tfs.login(email, password)
+    hub.store.data["twentyfoursix_email"] = email
+    hub.store.data["twentyfoursix_password"] = password
+    await hub.store.save()
+    return json_response({
+        "ok": True,
+        "twentyfoursix_email": email,
+        "twentyfoursix_configured": True,
+    })
+
+
+async def api_24six_logout(request: web.Request) -> web.Response:
+    hub = require_hub()
+    hub.store.data["twentyfoursix_email"] = ""
+    hub.store.data["twentyfoursix_password"] = ""
+    await hub.store.save()
+    await hub.tfs.close()
+    return json_response({"ok": True, "twentyfoursix_email": "", "twentyfoursix_configured": False})
+
+
+async def api_24six_browse(request: web.Request) -> web.Response:
+    hub = require_hub()
+    email, password = _tfs_credentials(hub)
+    data = await hub.tfs.browse(email, password)
+    return json_response({"ok": True, **data})
+
+
+async def api_24six_items(request: web.Request) -> web.Response:
+    hub = require_hub()
+    email, password = _tfs_credentials(hub)
+    kind = request.match_info["kind"]
+    item_id = request.match_info["item_id"]
+    data = await hub.tfs.list_tracks(kind, item_id, email, password)
+    return json_response({"ok": True, **data})
+
+
+async def api_24six_search(request: web.Request) -> web.Response:
+    hub = require_hub()
+    email, password = _tfs_credentials(hub)
+    payload = await request.json()
+    query = str(payload.get("q") or "").strip()
+    items = await hub.tfs.search(query, email, password)
+    return json_response({"ok": True, "items": items})
+
+
+async def api_24six_play(request: web.Request) -> web.Response:
+    hub = require_hub()
+    payload = await request.json()
+    entity_id = str(payload.get("entity_id") or "")
+    content_id = payload.get("content_id")
+    title = str(payload.get("title") or "24Six Track")
+    audio_format = str(payload.get("audio_format") or "m4a")
+    announce = bool(payload.get("announce", False))
+    if not entity_id.startswith("media_player."):
+        raise HubError("Choose a media player.")
+    if not content_id:
+        raise TwentyFourSixError("Choose a 24Six song first.")
+    hub.active_radio_sessions.pop(entity_id, None)
+    await hub.play_24six(entity_id, content_id, title=title, audio_format=audio_format, announce=announce)
     return json_response({"ok": True})
 
 
@@ -2071,6 +2213,12 @@ def create_ui_app() -> web.Application:
     app.router.add_post("/api/radios/{station_id}/play", api_play_radio)
 
     app.router.add_post("/api/play/local", api_play_local)
+    app.router.add_post("/api/24six/login", api_24six_login)
+    app.router.add_post("/api/24six/logout", api_24six_logout)
+    app.router.add_get("/api/24six/browse", api_24six_browse)
+    app.router.add_get("/api/24six/items/{kind}/{item_id}", api_24six_items)
+    app.router.add_post("/api/24six/search", api_24six_search)
+    app.router.add_post("/api/24six/play", api_24six_play)
     app.router.add_post("/api/control", api_control)
     app.router.add_post("/api/volume", api_volume)
 
